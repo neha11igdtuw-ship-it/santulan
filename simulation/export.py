@@ -1,16 +1,16 @@
+"""Builds the data behind prototype.html. Two feeders get very noisy readings to show the quality gate at work."""
 import numpy as np, json
 from v2 import *
 D=[]
-for s in range(5000,5024):
-    ph,I,V,ref=feeder(s); V,ref=degrade(V,ref,CASES[1],np.random.default_rng(s+77777)); g=gate(V,ref)
-    e=refine(V,ref); _,mv=rebalance(I,e,5); new=ph.copy(); jobs=[]
+for n,s in enumerate(range(9200,9224)):
+    ph,I,V,ref=feeder(s); V,ref=degrade(V,ref,CASES[3 if n in (4,15) else 1],np.random.default_rng(s+77777)); g=gate(V,ref)
+    e=refine(V,ref); mv=plan(I,e) if g>=.9 else []; new=ph.copy(); jobs=[]
     for i,q in mv:
-        if e[i]==ph[i]: jobs.append({'m':f'M-{s%1000:03d}{i:02d}','f':int(ph[i]),'t':int(q)}); new[i]=q
+        if e[i]==ph[i]: jobs.append({'m':f'M-{n+1:03d}{i:02d}','f':int(ph[i]),'t':int(q)}); new[i]=q
     h=(np.arange(T)%STEP)/4; amb=34+6*np.sin(2*np.pi*(h-9)/24)
     def st(x):
-        L=phases(I,x)/IR; pk=np.quantile(L,.99,axis=0); w=pk.argmax(); hs,_=hotspot(L[:,w],amb)
-        day=np.quantile(L.reshape(14,STEP,3),.9,axis=0)[::4]*100
-        return {'pk':[round(float(v)*100) for v in pk],'hot':round(float(np.quantile(hs,.99))),'day':np.round(day,1).tolist()}
-    D.append({'id':f'DT-{s%1000+1:03d}','gate':round(g*100),'before':st(ph),'after':st(new),'jobs':jobs})
-D.sort(key=lambda d:-max(d['before']['pk'])); json.dump(D,open('proto.json','w'))
-for d in D[:4]+D[-3:]: print(d['id'],d['gate'],d['before']['pk'],d['after']['pk'],d['before']['hot'],d['after']['hot'],len(d['jobs']))
+        L=phases(I,x)/IR; day=np.quantile(L.reshape(14,24,4,3).transpose(0,2,1,3).reshape(56,24,3),.9,axis=0)*100
+        return {'pk':[round(float(v)*100) for v in np.quantile(L,.99,axis=0)],'hot':round(float(np.quantile(hotspot(L,amb),.99))),'day':np.round(day,1).tolist()}
+    D.append({'id':f'DT-{n+1:03d}','gate':round(g*100),'before':st(ph),'after':st(new),'jobs':jobs})
+D.sort(key=lambda d:-d['before']['hot']); json.dump(D,open('proto.json','w'))
+for d in D: print(d['id'],d['gate'],d['before']['pk'],d['after']['pk'],d['before']['hot'],d['after']['hot'],len(d['jobs']))

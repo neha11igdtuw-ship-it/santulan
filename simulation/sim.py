@@ -1,7 +1,6 @@
-"""Synthetic proof-of-concept: phase identification + rebalancing + IEC-style hot-spot.
+"""Simulated feeders, move optimiser and heat model.
 All data here is SIMULATED. Seeds fixed, many random feeders, no cherry-picking."""
-import numpy as np, json, sys
-from concurrent.futures import ProcessPoolExecutor
+import numpy as np
 
 DAYS, STEP = 14, 96            # 15-minute blocks
 T = DAYS*STEP
@@ -24,28 +23,16 @@ def feeder(seed, n=60, skew=(.5,.3,.2)):
     dist = np.sort(r.uniform(.05,1,n))
     I = P*1000/(230*.95)
     Rseg, Rsrv = .10, .05                          # ohm full main, ohm service drop
-    V = np.empty((T,n)); common = 230*(1+.015*np.sin(2*np.pi*(h-4)/24))+r.normal(0,.8,T)
-    ph_src = [common+r.normal(0,.5,T) for _ in range(3)]
-    for p in range(3):
-        idx = np.where(phase==p)[0]
-        if len(idx)==0: continue
-        M = np.minimum.outer(dist[idx],dist[idx])*Rseg
-        V[:,idx] = ph_src[p][:,None]-I[:,idx]@M-I[:,idx]*Rsrv
+    common = 230*(1+.015*np.sin(2*np.pi*(h-4)/24))+r.normal(0,.8,T)
+    src = np.stack([common+r.normal(0,.5,T) for _ in range(3)],1)
+    # Shared neutral (same resistance as a phase wire): load on one phase also shifts the other two.
+    M = np.minimum.outer(dist,dist); same = phase[:,None]==phase[None,:]
+    V = src[:,phase]-I@(M*Rseg*(same+np.where(same,1,-.5))).T-I*Rsrv
     # meter error: class-1-like gain error, noise, 0.1 V rounding, 2% missing
     Vm = V*(1+r.normal(0,.004,n))+r.normal(0,.25,V.shape); Vm = np.round(Vm,1)
     Vm[r.random(V.shape)<.02] = np.nan
-    ref = np.stack([ph_src[p]-(I[:,phase==p].sum(1))*.01 for p in range(3)],1)+r.normal(0,.25,(T,3))
+    ref = src-np.stack([I[:,phase==p].sum(1) for p in range(3)],1)*.01+r.normal(0,.25,(T,3))
     return phase, I, Vm, ref
-
-def identify(Vm, ref):
-    """Correlate changes in each meter's voltage with the DT meter's three phase voltages."""
-    V = np.where(np.isnan(Vm), np.nanmedian(Vm,0), Vm)
-    dV, dR = np.diff(V,axis=0), np.diff(ref,axis=0)
-    dV = dV-dV.mean(1,keepdims=True)*0
-    a = (dV-dV.mean(0))/dV.std(0); b = (dR-dR.mean(0))/dR.std(0)
-    C = a.T@b/len(a)
-    s = np.sort(C,1)
-    return C.argmax(1), s[:,2]-s[:,1]
 
 def phases(I,ph): return np.stack([I[:,ph==p].sum(1) for p in range(3)],1)
 
@@ -65,46 +52,23 @@ def rebalance(I, ph, k):
         ph[best[1][0]]=best[1][1]; moves.append(best[1])
     return ph, moves
 
-def hotspot(load, amb):
-    """IEC 60076-7 steady-state form with first-order oil lag, ONAN distribution values."""
-    R,x,y,dTo,H_g,tau = 5,.8,1.6,55,23,180.0
-    top = np.empty(len(load)); th=dTo*((1+R*load[0]**2)/(1+R))**x
-    for t,K in enumerate(load):
-        th += (dTo*((1+R*K*K)/(1+R))**x-th)*(1-np.exp(-15/tau)); top[t]=th
-    hs = amb+top+H_g*load**y
-    return hs, 2**((hs-98)/6)
+def hotspot(L, amb):
+    """Hot-spot of the most loaded phase, using the IEC 60076-7 equation form with ONAN distribution values.
+    L = per-unit load of the three phases. The shared oil is heated by the losses of all three phases,
+    while the winding-to-oil rise follows the most loaded phase alone."""
+    R,x,y,dTo,Hg,tau = 5,.8,1.6,55,23,180.0
+    K = L[:,np.quantile(L,.99,axis=0).argmax()]; K2 = (L**2).mean(1)
+    rise = lambda k2: dTo*((1+R*k2)/(1+R))**x
+    top = np.empty(len(L)); th = rise(K2[0])
+    for t in range(len(L)):
+        th += (rise(K2[t])-th)*(1-np.exp(-15/tau)); top[t]=th
+    return amb+top+Hg*K**y
 
-def one(seed):
-    ph,I,Vm,ref = feeder(seed)
-    est,_ = identify(Vm,ref)
-    acc = (est==ph).mean()
-    _,moves = rebalance(I,est,5)               # plan made on ESTIMATED phases ...
-    new = ph.copy()
-    for i,q in moves:                           # crew confirms true phase on site, moves to q
-        new[i]=q
-    h=(np.arange(T)%STEP)/4; amb=34+6*np.sin(2*np.pi*(h-9)/24)
-    out={'acc':acc,'moves':len(moves)}
-    for nm,pp in(('before',ph),('after',new)):
-        L=phases(I,pp); worst=L.max(1)/IR
-        pk=np.quantile(L,.99,axis=0)
-        w=L.sum(0).argmax() if 0 else pk.argmax()
-        hs,V=hotspot(L[:,w]/IR,amb)
-        out[nm]={'worst_peak':float(pk.max()/IR*100),'hot':float(np.quantile(hs,.99)),'age':float(V.mean()),
-                 'ph':[float(v/IR*100) for v in pk],
-                 'imb':float(np.mean((L.max(1)-L.mean(1))/L.mean(1))*100)}
-    return out
+def peak(I, ph): return float(np.quantile(phases(I,ph),.99,axis=0).max()/IR*100)
 
-if __name__=='__main__':
-    with ProcessPoolExecutor(6) as ex: R=list(ex.map(one,range(200)))
-    g=lambda f:np.array([f(r) for r in R])
-    q=lambda a:[round(float(v),2) for v in np.quantile(a,[.1,.5,.9])]
-    s={'n_feeders':len(R),'acc_mean':float(g(lambda r:r['acc']).mean()),'acc_q':q(g(lambda r:r['acc'])),
-       'moves':q(g(lambda r:r['moves']))}
-    for k in('worst_peak','hot','age','imb'):
-        s[k]={'before':q(g(lambda r:r['before'][k])),'after':q(g(lambda r:r['after'][k]))}
-    s['age_ratio']=q(g(lambda r:r['before']['age']/r['after']['age']))
-    s['overloaded']={w:float((g(lambda r:r[w]['worst_peak'])>100).mean()*100) for w in('before','after')}
-    s['worse']=int((g(lambda r:r['after']['worst_peak']-r['before']['worst_peak'])>0).sum())
-    wp=g(lambda r:r['before']['worst_peak']); m=int(np.argsort(wp)[len(wp)//2])
-    s['median_feeder']={'seed':m,**R[m]}
-    json.dump(s,open('sim.json','w'),indent=1); print(json.dumps(s))
+def plan(I, est, k=5, act_above=100, min_gain=5):
+    """Issue moves only when a phase is over its limit AND the plan is predicted to cut the peak meaningfully."""
+    before = peak(I,est)
+    if before <= act_above: return []
+    new, moves = rebalance(I,est,k)
+    return moves if before-peak(I,new) >= min_gain else []
