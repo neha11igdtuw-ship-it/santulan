@@ -9,7 +9,7 @@ for n,s in enumerate(range(9200,9224)):
         if e[i]==ph[i]: jobs.append({'m':f'M-{n+1:03d}{i:02d}','f':int(ph[i]),'t':int(q)}); new[i]=q
     h=(np.arange(T)%STEP)/4; amb=34+6*np.sin(2*np.pi*(h-9)/24)
     def st(x):
-        L=phases(I,x)/IR; day=np.quantile(L.reshape(14,24,4,3).transpose(0,2,1,3).reshape(56,24,3),.9,axis=0)*100
+        L=phases(I,x)/IR; day=L.reshape(14,24,4,3).mean((0,2))*100
         return {'pk':[round(float(v)*100) for v in np.quantile(L,.99,axis=0)],'hot':round(float(np.quantile(hotspot(L,amb),.99))),'day':np.round(day,1).tolist()}
     D.append({'id':f'DT-{n+1:03d}','gate':round(g*100),'before':st(ph),'after':st(new),'jobs':jobs})
 D.sort(key=lambda d:-d['before']['hot']); json.dump(D,open('proto.json','w'))
