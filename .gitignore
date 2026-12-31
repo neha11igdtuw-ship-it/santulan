@@ -1,0 +1,6 @@
+# Submission deck stays private until the online round closes
+*.pptx
+*.pdf
+__pycache__/
+simulation/proto.json
+.DS_Store
